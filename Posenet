@@ -1,0 +1,189 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PoseNet Live (Mobile)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;color:#fff;font-family:Arial;}
+    #container{display:flex;flex-direction:column;height:100%;}
+    /* area superior: overlay con puntos/lineas */
+    #topView{position:relative;flex:1;display:flex;align-items:center;justify-content:center;background:#000;}
+    #videoElement{position:absolute;bottom:0;left:0;width:100%;height:100%;object-fit:cover;display:block;z-index:1;}
+    canvas#overlay{position:absolute;left:0;top:0;width:100%;height:100%;z-index:2;pointer-events:none;}
+    /* area inferior: controles o mini imagen (si quieres) */
+    #controls{height:120px;background:#0b0b0b;padding:8px;box-sizing:border-box;display:flex;align-items:center;gap:8px;}
+    button{padding:10px 14px;border-radius:8px;border:0;background:#28a; color:white;font-weight:600;}
+    #status{color:#ddd;font-size:13px;margin-left:8px;}
+  </style>
+</head>
+<body>
+  <div id="container">
+    <div id="topView">
+      <video id="videoElement" playsinline autoplay muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div id="controls">
+      <button id="btnStart">Iniciar</button>
+      <button id="btnStop">Detener</button>
+      <div id="status">Estado: listo</div>
+    </div>
+  </div>
+
+  <!-- TensorFlow + PoseNet -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@2.8.6/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/posenet@2.2.1/dist/posenet.min.js"></script>
+
+  <script>
+  // Variables globales
+  let net = null;
+  const video = document.getElementById('videoElement');
+  const overlay = document.getElementById('overlay');
+  const ctx = overlay.getContext('2d');
+  const status = document.getElementById('status');
+  let running = false;
+  let rafId = null;
+
+  async function setupCamera() {
+    // pedir cámara trasera
+    const constraints = {
+      audio: false,
+      video: { facingMode: { exact: "environment" } } // forzar trasera
+    };
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      video.srcObject = stream;
+      await video.play();
+      return true;
+    } catch (e) {
+      // si falla con 'exact', probar sin exact (más compatible)
+      try {
+        const fallback = await navigator.mediaDevices.getUserMedia({audio:false, video: { facingMode: "environment" }});
+        video.srcObject = fallback;
+        await video.play();
+        return true;
+      } catch (err) {
+        console.error('No se pudo acceder a la cámara:', err);
+        status.textContent = 'Error: permiso/cámara no disponible';
+        return false;
+      }
+    }
+  }
+
+  function resizeCanvas() {
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    overlay.width = w;
+    overlay.height = h;
+    overlay.style.width = '100%';
+    overlay.style.height = '100%';
+  }
+
+  function drawKeypoints(keypoints, minConfidence, ctx, scale = 1) {
+    for (let i = 0; i < keypoints.length; i++) {
+      const kp = keypoints[i];
+      if (kp.score >= minConfidence) {
+        const { y, x } = kp.position;
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, 2 * Math.PI);
+        ctx.fillStyle = "#00FF88";
+        ctx.fill();
+      }
+    }
+  }
+
+  const adjacentPairs = [
+    ['leftShoulder','rightShoulder'],
+    ['leftHip','rightHip'],
+    ['leftShoulder','leftElbow'],
+    ['leftElbow','leftWrist'],
+    ['rightShoulder','rightElbow'],
+    ['rightElbow','rightWrist'],
+    ['leftHip','leftKnee'],
+    ['leftKnee','leftAnkle'],
+    ['rightHip','rightKnee'],
+    ['rightKnee','rightAnkle'],
+    ['leftShoulder','leftHip'],
+    ['rightShoulder','rightHip']
+  ];
+
+  function partByName(keypoints, name) {
+    return keypoints.find(k => k.part === name);
+  }
+
+  function drawSkeleton(keypoints, minConfidence, ctx) {
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(255,160,0,0.85)';
+    for (let pair of adjacentPairs) {
+      const p1 = partByName(keypoints, pair[0]);
+      const p2 = partByName(keypoints, pair[1]);
+      if (!p1 || !p2) continue;
+      if (p1.score >= minConfidence && p2.score >= minConfidence) {
+        ctx.beginPath();
+        ctx.moveTo(p1.position.x, p1.position.y);
+        ctx.lineTo(p2.position.x, p2.position.y);
+        ctx.stroke();
+      }
+    }
+  }
+
+  async function loadPosenet() {
+    status.textContent = 'Cargando PoseNet...';
+    net = await posenet.load({
+      architecture: 'MobileNetV1',
+      outputStride: 16,
+      inputResolution: { width: 257, height: 200 },
+      multiplier: 0.75
+    });
+    status.textContent = 'PoseNet cargado';
+  }
+
+  async function detectFrame() {
+    if (!running) return;
+    if (video.readyState < 2) {
+      rafId = requestAnimationFrame(detectFrame);
+      return;
+    }
+    resizeCanvas();
+    const pose = await net.estimateSinglePose(video, { flipHorizontal: false });
+    // limpiar overlay
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    // dibujar
+    drawKeypoints(pose.keypoints, 0.5, ctx);
+    drawSkeleton(pose.keypoints, 0.5, ctx);
+
+    // opcional: enviar datos al host (App Inventor) via postMessage
+    // window.parent.postMessage(JSON.stringify({type:'pose', keypoints:pose.keypoints}), '*');
+
+    rafId = requestAnimationFrame(detectFrame);
+  }
+
+  document.getElementById('btnStart').addEventListener('click', async () => {
+    if (running) return;
+    status.textContent = 'Iniciando cámara...';
+    const ok = await setupCamera();
+    if (!ok) return;
+    if (!net) await loadPosenet();
+    running = true;
+    status.textContent = 'Detectando pose...';
+    detectFrame();
+  });
+
+  document.getElementById('btnStop').addEventListener('click', () => {
+    running = false;
+    if (video && video.srcObject) {
+      const tracks = video.srcObject.getTracks();
+      tracks.forEach(t => t.stop());
+      video.srcObject = null;
+    }
+    if (rafId) cancelAnimationFrame(rafId);
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    status.textContent = 'Detenido';
+  });
+
+  // auto start si quieres (comentar si no se desea)
+  // window.addEventListener('load', () => document.getElementById('btnStart').click());
+  </script>
+</body>
+</html>
